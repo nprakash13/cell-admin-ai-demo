@@ -1,0 +1,167 @@
+Here is the step-by-step setup to run your **Cell Administrator AI Assistant** completely offline on your laptop using **Ollama** and a local SQLite database.
+
+### Step 1: Install Ollama (While Online)
+* **Windows / macOS:** Download and run the official Ollama installer from `ollama.com`.
+* **Linux:** Run `curl -fsSL [https://ollama.com/install.sh](https://ollama.com/install.sh) | sh`.
+* Confirm the CLI works by running `ollama --version` in your terminal.
+
+### Step 2: Pull a Local Model & Verify the Server
+Download a model once so the weights are saved on disk:
+```bash
+ollama pull qwen2.5-coder:7b
+ollama list
+```
+*(If your laptop is tight on RAM, swap in a smaller model tag you prefer.)*
+
+Make sure the local server is up—it listens on `http://localhost:11434` by default with no API key required. You can check it with:
+```bash
+curl http://localhost:11434/api/version
+```
+
+### Step 3: Set Up the Project Folder Locally
+Create a local folder (separate from your public Streamlit Cloud repo so you don't accidentally commit local model notes):
+1. Put `generate_data.py` in the folder and run it once to create `cell_admin_dummy.db` and `cell_admin_dummy.csv`:
+   ```bash
+   python generate_data.py
+   ```
+2. Create a virtual environment and install only what the offline UI needs (`streamlit`, `pandas`, `requests`—no `google-genai` required):
+   ```bash
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate
+   # macOS/Linux: source .venv/bin/activate
+   pip install streamlit pandas requests
+   ```
+
+### Step 4: Create `app_offline.py`
+Save this version so it reads `cell_admin_dummy.db` in read-only mode and calls your local Ollama `POST /api/generate` endpoint:
+
+```python
+import os
+import sqlite3
+import pandas as pd
+import requests
+import streamlit as st
+from generate_data import build_dummy_data
+
+DB_PATH = "cell_admin_dummy.db"
+CSV_PATH = "cell_admin_dummy.csv"
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "qwen2.5-coder:7b"
+
+st.set_page_config(
+    page_title="Cell Administrator AI (Offline)",
+    page_icon="⚡",
+    layout="wide",
+)
+
+if not os.path.exists(DB_PATH):
+    build_dummy_data(DB_PATH, CSV_PATH)
+
+SCHEMA_DESC = """
+Table: cell_components
+Columns:
+- cell_id (TEXT, e.g. 'C-1001' to 'C-1100')
+- parent_stack_id (TEXT, e.g. 'STK-01' to 'STK-10')
+- component_type (TEXT)
+- component_serial_no (TEXT)
+- component_revision_ver (TEXT)
+- supplier_lot_batch_id (TEXT)
+- assembly_date (TEXT, YYYY-MM-DD)
+- operator_id (TEXT)
+- torque_test_status (TEXT: 'Pass', 'Fail', 'Pending')
+- leak_test_result (TEXT: 'Pass', 'Fail', 'Pending')
+- qa_signoff_date (TEXT)
+- lifecycle_status (TEXT: 'Active', 'In Refurbishment', 'New', 'Quarantined')
+- refurbishment_count (INTEGER)
+- last_refurbished_date (TEXT)
+- failure_mode_code (TEXT)
+- warranty_expiry_date (TEXT)
+- record_verified_flag (INTEGER: 1 or 0)
+"""
+
+
+def ollama_healthy() -> bool:
+    try:
+        r = requests.get("http://localhost:11434/api/version", timeout=3)
+        return r.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def generate_sql_offline(question: str, model: str) -> str:
+    prompt = f"""You are a read-only SQLite expert for the Cell Administrator database.
+Use ONLY this schema:
+{SCHEMA_DESC}
+
+Return ONLY a valid SQLite SELECT query for: "{question}"
+Rules:
+- SELECT only (no INSERT, UPDATE, DELETE, DROP, ALTER).
+- No markdown fences or explanations.
+- LIMIT 100 unless aggregating.
+"""
+    resp = requests.post(
+        OLLAMA_URL,
+        json={"model": model, "prompt": prompt, "stream": False},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    raw = resp.json().get("response", "").strip()
+    return raw.replace("```sql", "").replace("```", "").strip()
+
+
+def run_readonly_sql(sql: str) -> pd.DataFrame:
+    cleaned = sql.lstrip()
+    if not cleaned.upper().startswith("SELECT"):
+        raise ValueError("Blocked: Only read-only SELECT queries are permitted.")
+    with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+        return pd.read_sql_query(cleaned, conn)
+
+
+st.title("⚡ Cell Administrator AI — Offline Mode")
+st.caption("Local SQLite + Ollama inference. Zero external API calls.")
+
+with st.sidebar:
+    st.header("Offline Runtime")
+    model_name = st.text_input("Ollama model tag", value=OLLAMA_MODEL)
+    if ollama_healthy():
+        st.success("Ollama server reachable on localhost:11434")
+    else:
+        st.error("Ollama not reachable. Start Ollama / `ollama serve`.")
+
+st.markdown("**Quick questions:**")
+presets = [
+    "List all 10 components and serial numbers for cell C-1042.",
+    "Which active cells contain components from supplier lot LOT-2026-B?",
+    "Show all components where leak_test_result is Fail or Pending.",
+    "Count QA failures grouped by failure_mode_code.",
+]
+chosen = None
+cols = st.columns(2)
+for i, q in enumerate(presets):
+    if cols[i % 2].button(q, use_container_width=True):
+        chosen = q
+
+question = st.chat_input("Ask about cells, serial numbers, batches, or QA checks...") or chosen
+
+if question:
+    with st.spinner("Running local model to generate read-only SQL..."):
+        try:
+            sql = generate_sql_offline(question, model_name)
+            df = run_readonly_sql(sql)
+            with st.expander("Generated SQL", expanded=True):
+                st.code(sql, language="sql")
+            st.dataframe(df, use_container_width=True)
+        except Exception as exc:
+            st.error(f"Query failed: {exc}")
+```
+
+### Step 5: Test With Wi-Fi Off (Meeting Dry Run)
+1. Start Streamlit locally:
+   ```bash
+   streamlit run app_offline.py
+   ```
+2. Turn off Wi-Fi (and disconnect VPN/Ethernet if you want a true air-gapped check).
+3. Confirm the sidebar stays green and click one of the preset questions. If you hit a timeout on the first run, it is usually just loading the model into RAM/VRAM—the second query will be much faster.
+
+### Step 6: Corporate Laptop Caveat
+If your thyssenkrupp nucera work laptop blocks installers or outbound model downloads, run this dry run on your personal machine first, and ask IT/security ahead of time about approved local-inference tooling (or a lab workstation) before bringing any offline PoC onto a company device.
