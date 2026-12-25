@@ -10,7 +10,6 @@ CSV_PATH = "cell_admin_dummy.csv"
 
 st.set_page_config(
     page_title="Cell Administrator AI Assistant",
-    page_icon="⚡",
     layout="wide",
 )
 
