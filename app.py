@@ -76,7 +76,7 @@ def run_readonly_sql(sql: str):
         return pd.read_sql_query(sql, conn)
 
 # --- HEADER & KPIs ---
-st.title("⚡ Cell Administrator — AI Traceability Assistant")
+st.title("Cell Administrator — AI Traceability Assistant")
 st.caption("Read-only natural-language query demo over 100 synthetic green hydrogen cells (1,000 serialized components). Designed for offline/on-premise deployment.")
 
 total_cells, total_comps, verified_comps, qa_issues = get_kpis()
